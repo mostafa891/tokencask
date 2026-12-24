@@ -38,12 +38,12 @@ jobs:
           python-version: "3.12"
       - name: Install dependencies and build extension
         run: |
-          uv venv
+          uv venv --clear
           uv pip install maturin
           uv pip install -e ".[all,dev]"
       - name: Lint & Typecheck
         run: |
-          uv run ruff check .
-          uv run mypy python/ tests/ benchmarks/
+          uv run --no-sync ruff check .
+          uv run --no-sync mypy python/ tests/ benchmarks/
       - name: Run full test suite
-        run: uv run pytest -v
+        run: uv run --no-sync pytest -v
