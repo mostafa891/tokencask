@@ -1,0 +1,14 @@
+[package]
+name = "tokencask"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance cost-based token bucket rate limiter with Rust, Redis, and PostgreSQL backends."
+
+[lib]
+name = "_tokencask"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+quick_cache = "0.6"
+parking_lot = "0.12"

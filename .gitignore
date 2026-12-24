@@ -1,0 +1,28 @@
+# Rust / Maturin
+target/
+*.so
+*.pyd
+*.dylib
+*.dll
+
+# Python / Virtualenv / Tooling
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+
+# Internal notes
+SPEC.md
