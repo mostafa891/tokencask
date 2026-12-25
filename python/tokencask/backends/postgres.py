@@ -637,19 +637,26 @@ class PostgresBackend:
             )
             return _build_peek_result(row, capacity, refill_rate)
 
-        row = self._execute(
-            _ALLOW_SQL,
-            {
-                "key": key,
-                "capacity": float(capacity),
-                "refill_rate": float(refill_rate),
-                "cost": float(cost),
-                "ttl_secs": _compute_ttl_secs(capacity, refill_rate),
-            },
+        allow_params = {
+            "key": key,
+            "capacity": float(capacity),
+            "refill_rate": float(refill_rate),
+            "cost": float(cost),
+            "ttl_secs": _compute_ttl_secs(capacity, refill_rate),
+        }
+        row = None
+        for _ in range(3):
+            row = self._execute(_ALLOW_SQL, allow_params, fetch=True)
+            if row is not None:
+                return _build_allow_result(row, capacity, refill_rate, cost)
+
+        peek_row = self._execute(
+            _PEEK_SQL,
+            {"key": key, "capacity": float(capacity), "refill_rate": float(refill_rate)},
             fetch=True,
         )
-        assert row is not None
-        return _build_allow_result(row, capacity, refill_rate, cost)
+        remaining = float(peek_row[0]) if peek_row is not None else 0.0
+        return _build_allow_result((False, remaining), capacity, refill_rate, cost)
 
     def consume(
         self,
@@ -896,19 +903,26 @@ class AsyncPostgresBackend:
             )
             return _build_peek_result(row, capacity, refill_rate)
 
-        row = await self._execute(
-            _ALLOW_SQL,
-            {
-                "key": key,
-                "capacity": float(capacity),
-                "refill_rate": float(refill_rate),
-                "cost": float(cost),
-                "ttl_secs": _compute_ttl_secs(capacity, refill_rate),
-            },
+        allow_params = {
+            "key": key,
+            "capacity": float(capacity),
+            "refill_rate": float(refill_rate),
+            "cost": float(cost),
+            "ttl_secs": _compute_ttl_secs(capacity, refill_rate),
+        }
+        row = None
+        for _ in range(3):
+            row = await self._execute(_ALLOW_SQL, allow_params, fetch=True)
+            if row is not None:
+                return _build_allow_result(row, capacity, refill_rate, cost)
+
+        peek_row = await self._execute(
+            _PEEK_SQL,
+            {"key": key, "capacity": float(capacity), "refill_rate": float(refill_rate)},
             fetch=True,
         )
-        assert row is not None
-        return _build_allow_result(row, capacity, refill_rate, cost)
+        remaining = float(peek_row[0]) if peek_row is not None else 0.0
+        return _build_allow_result((False, remaining), capacity, refill_rate, cost)
 
     async def consume(
         self,
