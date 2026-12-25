@@ -1,6 +1,6 @@
 [package]
 name = "tokencask"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "High-performance cost-based token bucket rate limiter with Rust, Redis, and PostgreSQL backends."
 

@@ -28,6 +28,60 @@ class CostExceedsCapacityError(RateLimitError, ValueError):
     """Raised when a single request cost exceeds the bucket capacity."""
 
 
+class RateLimitTimeoutError(RateLimitError, TimeoutError):
+    """Raised when `acquire()` cannot obtain tokens within the requested timeout."""
+
+    def __init__(
+        self,
+        message: str = "Timed out waiting for rate limit tokens",
+        *,
+        result: RateLimitResult | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.result = result
+
+
+@dataclass(frozen=True)
+class LimitRule:
+    """Configuration for one named bucket inside a multi-limit check (e.g., RPM or TPM)."""
+
+    name: str
+    capacity: float
+    refill_rate: float
+    default_cost: float = 1.0
+    max_debt: float | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str):
+            raise TypeError("name must be a str")
+        if not self.name:
+            raise ValueError("name must not be empty")
+        validate_params(
+            self.capacity,
+            self.refill_rate,
+            self.default_cost,
+            allow_exceed=False,
+            max_debt=self.max_debt,
+            cost_name="default_cost",
+        )
+        object.__setattr__(self, "capacity", float(self.capacity))
+        object.__setattr__(self, "refill_rate", float(self.refill_rate))
+        object.__setattr__(self, "default_cost", float(self.default_cost))
+        if self.max_debt is not None:
+            object.__setattr__(self, "max_debt", float(self.max_debt))
+
+
+@dataclass(frozen=True)
+class MultiLimitResult:
+    """Aggregated outcome of an atomic multi-limit operation."""
+
+    allowed: bool
+    results: dict[str, RateLimitResult]
+    retry_after: float
+    reset_after: float
+    blocking_rule: str | None = None
+
+
 def ensure_finite_number(value: float, name: str) -> float:
     """Validates that `value` is a finite numeric value (excluding booleans)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):

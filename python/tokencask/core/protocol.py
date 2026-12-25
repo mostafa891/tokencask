@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
 from tokencask.core.models import RateLimitResult
@@ -67,3 +68,43 @@ class AsyncBackend(Protocol):
         refill_rate: float,
         amount: float,
     ) -> RateLimitResult: ...
+
+
+@runtime_checkable
+class SyncMultiBackend(Protocol):
+    """Protocol for synchronous backends supporting atomic multi-key operations."""
+
+    def allow_many(
+        self,
+        items: Sequence[tuple[str, float, float, float]],
+    ) -> list[RateLimitResult]: ...
+
+    def consume_many(
+        self,
+        items: Sequence[tuple[str, float, float, float, float | None]],
+    ) -> list[RateLimitResult]: ...
+
+    def refund_many(
+        self,
+        items: Sequence[tuple[str, float, float, float]],
+    ) -> list[RateLimitResult]: ...
+
+
+@runtime_checkable
+class AsyncMultiBackend(Protocol):
+    """Protocol for asynchronous backends supporting atomic multi-key operations."""
+
+    async def allow_many(
+        self,
+        items: Sequence[tuple[str, float, float, float]],
+    ) -> list[RateLimitResult]: ...
+
+    async def consume_many(
+        self,
+        items: Sequence[tuple[str, float, float, float, float | None]],
+    ) -> list[RateLimitResult]: ...
+
+    async def refund_many(
+        self,
+        items: Sequence[tuple[str, float, float, float]],
+    ) -> list[RateLimitResult]: ...

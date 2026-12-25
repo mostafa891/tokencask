@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Union, cast
 
 from tokencask.core.models import RateLimitResult, validate_params
@@ -255,6 +257,67 @@ WHERE rate_limits.key = %(key)s
 RETURNING rate_limits.tokens;
 """
 
+_ADVISORY_LOCK_SQL = """
+WITH ordered AS MATERIALIZED (
+    SELECT DISTINCT hashtextextended(k, 0) AS lock_id
+    FROM unnest(%(keys)s::TEXT[]) AS k
+    ORDER BY 1
+)
+SELECT pg_advisory_xact_lock(lock_id) FROM ordered;
+"""
+
+_SELECT_MANY_FOR_UPDATE_SQL = """
+WITH locked AS MATERIALIZED (
+    SELECT key, tokens, last_refill
+    FROM rate_limits
+    WHERE key = ANY(%(keys)s::TEXT[])
+    ORDER BY key
+    FOR UPDATE
+)
+SELECT clock_timestamp() AS now, l.key, l.tokens, l.last_refill
+FROM (VALUES (1)) AS _
+LEFT JOIN locked l ON TRUE;
+"""
+
+_SELECT_MANY_READ_SQL = """
+WITH ts AS (SELECT clock_timestamp() AS now)
+SELECT ts.now, r.key, r.tokens, r.last_refill
+FROM ts
+LEFT JOIN rate_limits r ON r.key = ANY(%(keys)s::TEXT[]);
+"""
+
+_UPSERT_MANY_SQL = """
+INSERT INTO rate_limits (key, tokens, last_refill, expires_at, last_allowed)
+SELECT k, t, lr, ea, TRUE
+FROM unnest(
+    %(keys)s::TEXT[],
+    %(tokens)s::DOUBLE PRECISION[],
+    %(last_refills)s::TIMESTAMPTZ[],
+    %(expires_ats)s::TIMESTAMPTZ[]
+) AS v(k, t, lr, ea)
+ON CONFLICT (key) DO UPDATE SET
+    tokens = EXCLUDED.tokens,
+    last_refill = EXCLUDED.last_refill,
+    expires_at = EXCLUDED.expires_at,
+    last_allowed = TRUE;
+"""
+
+_UPDATE_EXISTING_MANY_SQL = """
+UPDATE rate_limits AS r
+SET
+    tokens = v.t,
+    last_refill = v.lr,
+    expires_at = v.ea,
+    last_allowed = TRUE
+FROM unnest(
+    %(keys)s::TEXT[],
+    %(tokens)s::DOUBLE PRECISION[],
+    %(last_refills)s::TIMESTAMPTZ[],
+    %(expires_ats)s::TIMESTAMPTZ[]
+) AS v(k, t, lr, ea)
+WHERE r.key = v.k;
+"""
+
 
 def _validate_key(key: str) -> None:
     if not isinstance(key, str):
@@ -360,6 +423,154 @@ def _validate_conn_or_pool(conn_or_pool: Any, *, async_mode: bool) -> bool:
             f"conn_or_pool must be a {kind}psycopg Connection or ConnectionPool"
         )
     return is_pool
+
+
+def _validate_multi_key(key: str, seen: set[str]) -> None:
+    _validate_key(key)
+    if key in seen:
+        raise ValueError("duplicate key in multi-limit operation")
+    seen.add(key)
+
+
+def _parse_locked_rows(
+    rows: Sequence[tuple[Any, ...]],
+) -> tuple[Any, dict[str, tuple[float, Any]]]:
+    now_ts = rows[0][0]
+    existing: dict[str, tuple[float, Any]] = {}
+    for row in rows:
+        row_key = row[1]
+        if row_key is not None:
+            existing[str(row_key)] = (float(row[2]), row[3])
+    return now_ts, existing
+
+
+def _compute_refilled_pg(
+    existing_entry: tuple[float, Any] | None,
+    now_ts: Any,
+    capacity: float,
+    refill_rate: float,
+) -> float:
+    if existing_entry is None:
+        return capacity
+    tokens, last_refill = existing_entry
+    elapsed = max(0.0, float((now_ts - last_refill).total_seconds()))
+    return min(capacity, tokens + elapsed * refill_rate)
+
+
+def _pack_write_params(writes: list[tuple[str, float, Any, Any]]) -> dict[str, Any] | None:
+    if not writes:
+        return None
+    writes.sort(key=lambda item: item[0])
+    return {
+        "keys": [w[0] for w in writes],
+        "tokens": [w[1] for w in writes],
+        "last_refills": [w[2] for w in writes],
+        "expires_ats": [w[3] for w in writes],
+    }
+
+
+def _compute_allow_many_plan(
+    items: Sequence[tuple[str, float, float, float]],
+    now_ts: Any,
+    existing: dict[str, tuple[float, Any]],
+) -> tuple[list[RateLimitResult], dict[str, Any] | None]:
+    currents = [
+        _compute_refilled_pg(existing.get(key), now_ts, cap, rate)
+        for key, cap, rate, _ in items
+    ]
+    all_allowed = all(
+        cost == 0.0 or cur >= cost for cur, (_, _, _, cost) in zip(currents, items)
+    )
+    results: list[RateLimitResult] = []
+    writes: list[tuple[str, float, Any, Any]] = []
+
+    for (key, cap, rate, cost), cur in zip(items, currents):
+        entry = existing.get(key)
+        if all_allowed:
+            if cost > 0.0:
+                remaining = _normalize_zero(cur - cost)
+                write_ts = max(now_ts, entry[1]) if entry is not None else now_ts
+                expires_at = write_ts + timedelta(seconds=_compute_ttl_secs(cap, rate))
+                writes.append((key, remaining, write_ts, expires_at))
+                reset_after = max(0.0, (cap - remaining) / rate)
+                results.append(RateLimitResult(True, cap, remaining, 0.0, reset_after))
+            else:
+                norm_cur = _normalize_zero(cur)
+                reset_after = max(0.0, (cap - norm_cur) / rate)
+                results.append(RateLimitResult(True, cap, norm_cur, 0.0, reset_after))
+        else:
+            norm_cur = _normalize_zero(cur)
+            item_ok = cost == 0.0 or norm_cur >= cost
+            retry_after = 0.0 if item_ok else max(0.0, (cost - norm_cur) / rate)
+            reset_after = max(0.0, (cap - norm_cur) / rate)
+            results.append(RateLimitResult(item_ok, cap, norm_cur, retry_after, reset_after))
+
+    return results, (_pack_write_params(writes) if all_allowed else None)
+
+
+def _compute_consume_many_plan(
+    items: Sequence[tuple[str, float, float, float, float | None]],
+    now_ts: Any,
+    existing: dict[str, tuple[float, Any]],
+) -> tuple[list[RateLimitResult], dict[str, Any] | None]:
+    results: list[RateLimitResult] = []
+    writes: list[tuple[str, float, Any, Any]] = []
+
+    for key, cap, rate, cost, max_debt in items:
+        entry = existing.get(key)
+        cur = _compute_refilled_pg(entry, now_ts, cap, rate)
+        if cost == 0.0:
+            norm_cur = _normalize_zero(cur)
+            reset_after = max(0.0, (cap - norm_cur) / rate)
+            results.append(RateLimitResult(True, cap, norm_cur, 0.0, reset_after))
+            continue
+
+        min_tokens = -max_debt if max_debt is not None else _MIN_FINITE_TOKENS
+        if min_tokens == 0.0:
+            min_tokens = 0.0
+        clamped_min = max(_MIN_FINITE_TOKENS, min_tokens)
+        if cur <= clamped_min + cost:
+            remaining = clamped_min
+        else:
+            remaining = max(clamped_min, cur - cost)
+        remaining = _normalize_zero(remaining)
+        write_ts = max(now_ts, entry[1]) if entry is not None else now_ts
+        expires_at = write_ts + timedelta(seconds=_compute_ttl_secs(cap, rate, remaining))
+        writes.append((key, remaining, write_ts, expires_at))
+        reset_after = max(0.0, (cap - remaining) / rate)
+        results.append(RateLimitResult(True, cap, remaining, 0.0, reset_after))
+
+    return results, _pack_write_params(writes)
+
+
+def _compute_refund_many_plan(
+    items: Sequence[tuple[str, float, float, float]],
+    now_ts: Any,
+    existing: dict[str, tuple[float, Any]],
+) -> tuple[list[RateLimitResult], dict[str, Any] | None]:
+    results: list[RateLimitResult] = []
+    writes: list[tuple[str, float, Any, Any]] = []
+
+    for key, cap, rate, amount in items:
+        entry = existing.get(key)
+        if entry is None:
+            results.append(RateLimitResult(True, cap, cap, 0.0, 0.0))
+            continue
+        cur = _compute_refilled_pg(entry, now_ts, cap, rate)
+        if amount == 0.0:
+            norm_cur = _normalize_zero(cur)
+            reset_after = max(0.0, (cap - norm_cur) / rate)
+            results.append(RateLimitResult(True, cap, norm_cur, 0.0, reset_after))
+            continue
+        remaining = cap if cur >= (cap - amount) else min(cap, cur + amount)
+        remaining = _normalize_zero(remaining)
+        write_ts = max(now_ts, entry[1])
+        expires_at = write_ts + timedelta(seconds=_compute_ttl_secs(cap, rate, remaining))
+        writes.append((key, remaining, write_ts, expires_at))
+        reset_after = max(0.0, (cap - remaining) / rate)
+        results.append(RateLimitResult(True, cap, remaining, 0.0, reset_after))
+
+    return results, _pack_write_params(writes)
 
 
 class PostgresBackend:
@@ -502,6 +713,125 @@ class PostgresBackend:
         return _build_mutation_result(row[0], capacity, refill_rate)
 
 
+    def _run_multi_on_conn(
+        self,
+        conn: Connection[Any],
+        keys: list[str],
+        *,
+        needs_lock: bool,
+        write_sql: QueryNoTemplate,
+        plan_fn: Any,
+    ) -> list[RateLimitResult]:
+        if not needs_lock and conn.autocommit:
+            with conn.cursor() as cur:
+                cur.execute(_SELECT_MANY_READ_SQL, {"keys": keys})
+                rows = cur.fetchall()
+            now_ts, existing = _parse_locked_rows(rows)
+            results, _ = plan_fn(now_ts, existing)
+            return cast("list[RateLimitResult]", results)
+        with conn.transaction(), conn.cursor() as cur:
+            if needs_lock:
+                cur.execute(_ADVISORY_LOCK_SQL, {"keys": keys})
+                cur.execute(_SELECT_MANY_FOR_UPDATE_SQL, {"keys": keys})
+            else:
+                cur.execute(_SELECT_MANY_READ_SQL, {"keys": keys})
+            rows = cur.fetchall()
+            now_ts, existing = _parse_locked_rows(rows)
+            results, write_params = plan_fn(now_ts, existing)
+            if write_params is not None:
+                cur.execute(write_sql, write_params)
+            return cast("list[RateLimitResult]", results)
+
+    def _execute_multi(
+        self,
+        keys: list[str],
+        *,
+        needs_lock: bool,
+        write_sql: QueryNoTemplate,
+        plan_fn: Any,
+    ) -> list[RateLimitResult]:
+        if self._is_pool:
+            pool = cast("ConnectionPool[Any]", self._conn_or_pool)
+            with pool.connection() as conn:
+                return self._run_multi_on_conn(
+                    conn, keys, needs_lock=needs_lock, write_sql=write_sql, plan_fn=plan_fn
+                )
+        raw_conn = cast("Connection[Any]", self._conn_or_pool)
+        return self._run_multi_on_conn(
+            raw_conn, keys, needs_lock=needs_lock, write_sql=write_sql, plan_fn=plan_fn
+        )
+
+    def allow_many(
+        self,
+        items: Sequence[tuple[str, float, float, float]],
+    ) -> list[RateLimitResult]:
+        if not items:
+            return []
+        seen: set[str] = set()
+        normalized: list[tuple[str, float, float, float]] = []
+        for key, capacity, refill_rate, cost in items:
+            _validate_multi_key(key, seen)
+            validate_params(capacity, refill_rate, cost, allow_exceed=False)
+            normalized.append((key, float(capacity), float(refill_rate), float(cost)))
+        keys = [it[0] for it in normalized]
+        needs_lock = any(it[3] > 0.0 for it in normalized)
+        return self._execute_multi(
+            keys,
+            needs_lock=needs_lock,
+            write_sql=_UPSERT_MANY_SQL,
+            plan_fn=lambda now_ts, existing: _compute_allow_many_plan(
+                normalized, now_ts, existing
+            ),
+        )
+
+    def consume_many(
+        self,
+        items: Sequence[tuple[str, float, float, float, float | None]],
+    ) -> list[RateLimitResult]:
+        if not items:
+            return []
+        seen: set[str] = set()
+        normalized: list[tuple[str, float, float, float, float | None]] = []
+        for key, capacity, refill_rate, cost, max_debt in items:
+            _validate_multi_key(key, seen)
+            validate_params(capacity, refill_rate, cost, allow_exceed=True, max_debt=max_debt)
+            debt = float(max_debt) if max_debt is not None else None
+            normalized.append((key, float(capacity), float(refill_rate), float(cost), debt))
+        keys = [it[0] for it in normalized]
+        needs_lock = any(it[3] > 0.0 for it in normalized)
+        return self._execute_multi(
+            keys,
+            needs_lock=needs_lock,
+            write_sql=_UPSERT_MANY_SQL,
+            plan_fn=lambda now_ts, existing: _compute_consume_many_plan(
+                normalized, now_ts, existing
+            ),
+        )
+
+    def refund_many(
+        self,
+        items: Sequence[tuple[str, float, float, float]],
+    ) -> list[RateLimitResult]:
+        if not items:
+            return []
+        seen: set[str] = set()
+        normalized: list[tuple[str, float, float, float]] = []
+        for key, capacity, refill_rate, amount in items:
+            _validate_multi_key(key, seen)
+            validate_params(capacity, refill_rate, amount, allow_exceed=True, cost_name="amount")
+            normalized.append((key, float(capacity), float(refill_rate), float(amount)))
+        keys = [it[0] for it in normalized]
+        needs_lock = any(it[3] > 0.0 for it in normalized)
+        return self._execute_multi(
+            keys,
+            needs_lock=needs_lock,
+            write_sql=_UPDATE_EXISTING_MANY_SQL,
+            plan_fn=lambda now_ts, existing: _compute_refund_many_plan(
+                normalized, now_ts, existing
+            ),
+        )
+
+
 class AsyncPostgresBackend:
     """Asynchronous PostgreSQL backend using single-round-trip atomic SQL upserts."""
 
@@ -640,3 +970,121 @@ class AsyncPostgresBackend:
         if row is None:
             return _build_peek_result(None, capacity, refill_rate)
         return _build_mutation_result(row[0], capacity, refill_rate)
+
+    async def _run_multi_on_conn(
+        self,
+        conn: AsyncConnection[Any],
+        keys: list[str],
+        *,
+        needs_lock: bool,
+        write_sql: QueryNoTemplate,
+        plan_fn: Any,
+    ) -> list[RateLimitResult]:
+        if not needs_lock and conn.autocommit:
+            async with conn.cursor() as cur:
+                await cur.execute(_SELECT_MANY_READ_SQL, {"keys": keys})
+                rows = await cur.fetchall()
+            now_ts, existing = _parse_locked_rows(rows)
+            results, _ = plan_fn(now_ts, existing)
+            return cast("list[RateLimitResult]", results)
+        async with conn.transaction(), conn.cursor() as cur:
+            if needs_lock:
+                await cur.execute(_ADVISORY_LOCK_SQL, {"keys": keys})
+                await cur.execute(_SELECT_MANY_FOR_UPDATE_SQL, {"keys": keys})
+            else:
+                await cur.execute(_SELECT_MANY_READ_SQL, {"keys": keys})
+            rows = await cur.fetchall()
+            now_ts, existing = _parse_locked_rows(rows)
+            results, write_params = plan_fn(now_ts, existing)
+            if write_params is not None:
+                await cur.execute(write_sql, write_params)
+            return cast("list[RateLimitResult]", results)
+
+    async def _execute_multi(
+        self,
+        keys: list[str],
+        *,
+        needs_lock: bool,
+        write_sql: QueryNoTemplate,
+        plan_fn: Any,
+    ) -> list[RateLimitResult]:
+        if self._is_pool:
+            pool = cast("AsyncConnectionPool[Any]", self._conn_or_pool)
+            async with pool.connection() as conn:
+                return await self._run_multi_on_conn(
+                    conn, keys, needs_lock=needs_lock, write_sql=write_sql, plan_fn=plan_fn
+                )
+        raw_conn = cast("AsyncConnection[Any]", self._conn_or_pool)
+        return await self._run_multi_on_conn(
+            raw_conn, keys, needs_lock=needs_lock, write_sql=write_sql, plan_fn=plan_fn
+        )
+
+    async def allow_many(
+        self,
+        items: Sequence[tuple[str, float, float, float]],
+    ) -> list[RateLimitResult]:
+        if not items:
+            return []
+        seen: set[str] = set()
+        normalized: list[tuple[str, float, float, float]] = []
+        for key, capacity, refill_rate, cost in items:
+            _validate_multi_key(key, seen)
+            validate_params(capacity, refill_rate, cost, allow_exceed=False)
+            normalized.append((key, float(capacity), float(refill_rate), float(cost)))
+        keys = [it[0] for it in normalized]
+        needs_lock = any(it[3] > 0.0 for it in normalized)
+        return await self._execute_multi(
+            keys,
+            needs_lock=needs_lock,
+            write_sql=_UPSERT_MANY_SQL,
+            plan_fn=lambda now_ts, existing: _compute_allow_many_plan(
+                normalized, now_ts, existing
+            ),
+        )
+
+    async def consume_many(
+        self,
+        items: Sequence[tuple[str, float, float, float, float | None]],
+    ) -> list[RateLimitResult]:
+        if not items:
+            return []
+        seen: set[str] = set()
+        normalized: list[tuple[str, float, float, float, float | None]] = []
+        for key, capacity, refill_rate, cost, max_debt in items:
+            _validate_multi_key(key, seen)
+            validate_params(capacity, refill_rate, cost, allow_exceed=True, max_debt=max_debt)
+            debt = float(max_debt) if max_debt is not None else None
+            normalized.append((key, float(capacity), float(refill_rate), float(cost), debt))
+        keys = [it[0] for it in normalized]
+        needs_lock = any(it[3] > 0.0 for it in normalized)
+        return await self._execute_multi(
+            keys,
+            needs_lock=needs_lock,
+            write_sql=_UPSERT_MANY_SQL,
+            plan_fn=lambda now_ts, existing: _compute_consume_many_plan(
+                normalized, now_ts, existing
+            ),
+        )
+
+    async def refund_many(
+        self,
+        items: Sequence[tuple[str, float, float, float]],
+    ) -> list[RateLimitResult]:
+        if not items:
+            return []
+        seen: set[str] = set()
+        normalized: list[tuple[str, float, float, float]] = []
+        for key, capacity, refill_rate, amount in items:
+            _validate_multi_key(key, seen)
+            validate_params(capacity, refill_rate, amount, allow_exceed=True, cost_name="amount")
+            normalized.append((key, float(capacity), float(refill_rate), float(amount)))
+        keys = [it[0] for it in normalized]
+        needs_lock = any(it[3] > 0.0 for it in normalized)
+        return await self._execute_multi(
+            keys,
+            needs_lock=needs_lock,
+            write_sql=_UPDATE_EXISTING_MANY_SQL,
+            plan_fn=lambda now_ts, existing: _compute_refund_many_plan(
+                normalized, now_ts, existing
+            ),
+        )

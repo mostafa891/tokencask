@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from typing import Any
 
-from tokencask import MemoryBackend, RateLimiter
+from tokencask import LimitRule, MemoryBackend, MultiRateLimiter, RateLimiter
 
 
 def _cpu_model() -> str:
@@ -282,6 +282,108 @@ def _bench_redis_lua() -> None:
         client.close()
 
 
+def _bench_v020_features() -> None:
+    print("\n## 5. v0.2.0 Features Benchmark")
+    # 5A. Rust Atomic Multi-Limit (RPM + TPM, 2 rules)
+    rules = [
+        LimitRule(name="rpm", capacity=1_000_000.0, refill_rate=100_000.0, default_cost=1.0),
+        LimitRule(name="tpm", capacity=100_000_000.0, refill_rate=10_000_000.0, default_cost=100.0),
+    ]
+    multi = MultiRateLimiter(MemoryBackend(max_keys=20_000), rules)
+    lat_us: list[float] = []
+    for i in range(20_000):
+        t0 = time.perf_counter_ns()
+        multi.allow(f"m:{i & 1023}")
+        lat_us.append((time.perf_counter_ns() - t0) / 1000.0)
+    lat_us.sort()
+    print(
+        f"- Rust Multi-Limit (RPM+TPM, 20k ops) -> p50: {_percentile(lat_us, 0.50):.2f} µs | "
+        f"p95: {_percentile(lat_us, 0.95):.2f} µs | p99: {_percentile(lat_us, 0.99):.2f} µs"
+    )
+
+    for threads, per_thread in ((1, 25_000), (8, 25_000)):
+        barrier = Barrier(threads, timeout=30.0)
+        keys = [f"mt:{i & 1023}" for i in range(per_thread)]
+
+        def run_multi(b: Barrier = barrier, ks: list[str] = keys) -> None:
+            b.wait()
+            for k in ks:
+                multi.allow(k)
+
+        start = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            for fut in [pool.submit(run_multi) for _ in range(threads)]:
+                fut.result()
+        ops_sec = (threads * per_thread) / (time.perf_counter() - start)
+        print(f"- Rust Multi-Limit ({threads:2d} threads) -> {ops_sec:,.0f} ops/s")
+
+    # 5B. Redis Flood Short-Circuit (rejection_cache=True vs False)
+    if not _is_installed("redis"):
+        print("- Redis Flood Short-Circuit -> Skipped (`redis` package not installed).")
+        return
+
+    import redis
+    from redis.exceptions import RedisError
+
+    from tokencask import RedisBackend
+
+    prefix = f"bench_neg:{uuid.uuid4().hex[:8]}:"
+    client = redis.Redis(
+        host="127.0.0.1",
+        port=6379,
+        db=15,
+        socket_timeout=2.0,
+        socket_connect_timeout=0.5,
+    )
+    try:
+        client.ping()
+    except (OSError, RedisError):
+        print("- Redis Flood Short-Circuit -> Skipped (local Redis not reachable on 127.0.0.1:6379).")
+        client.close()
+        return
+
+    try:
+        n_flood = 2_000
+        backend = RedisBackend(client)
+        results: dict[str, tuple[float, float, float, float]] = {}
+        for label, use_cache in (("without rejection_cache", False), ("with rejection_cache=True", True)):
+            lim = RateLimiter(
+                backend,
+                capacity=1.0,
+                refill_rate=0.01,
+                key_prefix=f"{prefix}{int(use_cache)}:",
+                rejection_cache=use_cache,
+                rejection_cache_max_ttl=5.0,
+            )
+            # Exhaust key first so all n_flood requests are rejections.
+            lim.allow("flood", cost=1.0)
+            samples: list[float] = []
+            start = time.perf_counter()
+            for _ in range(n_flood):
+                t0 = time.perf_counter_ns()
+                lim.allow("flood", cost=1.0)
+                samples.append((time.perf_counter_ns() - t0) / 1000.0)
+            ops_sec = n_flood / (time.perf_counter() - start)
+            samples.sort()
+            p50 = _percentile(samples, 0.50)
+            p95 = _percentile(samples, 0.95)
+            p99 = _percentile(samples, 0.99)
+            results[label] = (ops_sec, p50, p95, p99)
+            print(
+                f"- Redis Flood {label:25s} -> {ops_sec:,.0f} ops/s | "
+                f"p50: {p50:.2f} µs | p95: {p95:.2f} µs | p99: {p99:.2f} µs"
+            )
+        uncached_ops = results["without rejection_cache"][0]
+        cached_ops = results["with rejection_cache=True"][0]
+        if uncached_ops > 0.0:
+            print(f"- Local Rejection Cache speedup -> {cached_ops / uncached_ops:.1f}x faster")
+    finally:
+        keys_to_del = list(client.scan_iter(match=f"{prefix}*"))
+        if keys_to_del:
+            client.delete(*keys_to_del)
+        client.close()
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Benchmark TokenCask vs Python limiters")
     parser.add_argument("--million", action="store_true", help="Include 1,000,000-key RSS test")
@@ -337,6 +439,7 @@ def main(argv: list[str] | None = None) -> None:
         )
 
     _bench_redis_lua()
+    _bench_v020_features()
 
     print("\n## Markdown Table (Ready for README.md)")
     header = "| Metric | " + " | ".join(f"`{t}`" for t in targets) + " |"

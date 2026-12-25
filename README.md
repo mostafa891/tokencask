@@ -1,6 +1,7 @@
 # TokenCask
 
 [![CI](https://github.com/mostafa891/tokencask/actions/workflows/ci.yml/badge.svg)](https://github.com/mostafa891/tokencask/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/tokencask.svg)](https://pypi.org/project/tokencask/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 High-performance, **cost-based Token Bucket** rate limiting for Python, FastAPI, Django, and any ASGI framework — powered by a deadlock-free **Rust** in-memory engine, atomic **Redis/Valkey/Dragonfly** Lua scripts, and single-round-trip **PostgreSQL** upserts.
@@ -14,10 +15,13 @@ Built for both classic HTTP throttling (`cost=1`) and **AI / LLM workloads** (va
 - **Rust In-Memory Engine (`MemoryBackend` / `AsyncMemoryBackend`):**
   - Monotonic `std::time::Instant` clock (immune to NTP clock jumps).
   - Bounded `quick_cache` (S3-FIFO $O(1)$ eviction) + per-bucket `parking_lot::Mutex` (deadlock-free).
-  - Sub-microsecond hot paths avoid CPython GIL thrashing for **655k+ ops/s** across 4–16 threads, while bulk `clear()` releases the GIL via `py.allow_threads`.
+  - Sub-microsecond hot paths avoid CPython GIL thrashing for **580k–665k ops/s** across 1–16 threads, while bulk `clear()` releases the GIL via `py.allow_threads`.
 - **Distributed Backends:**
   - **Redis / Valkey / Dragonfly:** Single atomic Lua script using `KEYS[1]` (Cluster-safe), `TIME`, zero writes on rejection, and debt-aware `PEXPIRE`.
   - **PostgreSQL (`psycopg` v3):** Single atomic `INSERT ... ON CONFLICT DO UPDATE ... WHERE` Data-Modifying CTE with **zero MVCC writes on rejection**, `clock_timestamp()`, debt-aware `expires_at`, and `cleanup_expired()`.
+- **Atomic Multi-Limit (`MultiRateLimiter` / `AsyncMultiRateLimiter`):** All-or-nothing multi-rule enforcement (e.g., RPM + TPM) across Rust (deadlock-free canonical lock ordering, zero cache pollution on reject), Redis (single atomic Lua script with Cluster Hash Tags `{key}`), and PostgreSQL (`pg_advisory_xact_lock` + `FOR UPDATE` + zero MVCC writes on reject).
+- **Ephemeral Local Rejection Cache (`rejection_cache=True`):** Bounded Rust negative cache (`RustRejectionCache`) with cost-aware bypass, ABA-safe `AtomicU64` invalidation epoch on `refund()`, conservative RTT subtraction, and zero cache poisoning from `fallback`.
+- **Client-Side Blocking `acquire()`:** Sync and async outbound throttling with monotonic deadlines, fail-fast `RateLimitTimeoutError`, and budget-clamped jitter.
 - **Resilience First:** Automatic `fallback` Insurance Limiter (e.g., fall back to local Rust memory if Redis drops) + configurable `fail_open=True/False`.
 - **LLM & Framework Ready:**
   - `token_budget()` / `track_stream()` with automatic **OpenAI**, **Anthropic**, and **Google Gemini (`usage_metadata`)** streaming reconciliation, weighted `input_weight` / `output_weight`, and `GeneratorExit` protection.
@@ -146,6 +150,53 @@ limiter = RateLimiter(backend, capacity=100, refill_rate=5)
 # backend.cleanup_expired()
 ```
 
+### 6. Atomic Multi-Limit (RPM + TPM for AI APIs)
+
+```python
+from tokencask import LimitRule, MemoryBackend, MultiRateLimiter
+
+rules = [
+    LimitRule(name="rpm", capacity=60, refill_rate=1, default_cost=1),
+    LimitRule(name="tpm", capacity=100_000, refill_rate=1_666.7, default_cost=500, max_debt=5_000),
+]
+# Works identically with MemoryBackend, RedisBackend (Cluster Hash Tags `{user}`), and PostgresBackend
+limiter = MultiRateLimiter(MemoryBackend(), rules)
+
+res = limiter.allow("org:acme", {"rpm": 1, "tpm": 2_000})
+if not res.allowed:
+    print(f"Blocked by {res.blocking_rule}; retry after {res.retry_after:.2f}s")
+```
+
+### 7. Local Rejection Cache (Flood Protection for Redis / PostgreSQL)
+
+```python
+from tokencask import RateLimiter, RedisBackend
+
+limiter = RateLimiter(
+    RedisBackend(redis_client),
+    capacity=100,
+    refill_rate=10,
+    rejection_cache=True,
+    rejection_cache_max_keys=10_000,
+    rejection_cache_max_ttl=5.0,
+)
+# Floods on exhausted keys are short-circuited locally in Rust without hitting Redis.
+# Lower-cost requests, cost=0.0 peeks, and refund()/reconcile() automatically bypass/invalidate.
+```
+
+### 8. Client-Side Outbound Throttling (`acquire()`)
+
+```python
+from tokencask import MemoryBackend, RateLimiter, RateLimitTimeoutError
+
+outbound = RateLimiter(MemoryBackend(), capacity=5, refill_rate=2)
+try:
+    outbound.acquire("openai:api", cost=1, timeout=2.0, jitter=0.05)
+    call_external_api()
+except RateLimitTimeoutError as exc:
+    print(f"Skipped call; retry_after={exc.result.retry_after if exc.result else 0:.2f}s")
+```
+
 ---
 
 ## Production Notes
@@ -183,13 +234,19 @@ uv run python benchmarks/bench_memory.py --million
 - **Latency (2k calls):** `p50: 150.5 µs` | `p95: 281.9 µs` | `p99: 378.5 µs`
 - **Throughput:** `4,771 ops/s` (1 thread) | `5,781 ops/s` (8 threads)
 
+**v0.2.0 Features (`--release`, same machine):**
+- **Rust Atomic Multi-Limit (RPM + TPM, 2 rules):** `226,765 ops/s` (1 thread) | `201,513 ops/s` (8 threads) | `p50: 4.36 µs` | `p95: 5.72 µs` | `p99: 8.72 µs`
+- **Redis Flood Short-Circuit (2,000 rejected requests on `127.0.0.1:6379`):**
+  - Without `rejection_cache`: `8,796 ops/s` | `p50: 100.83 µs` | `p95: 161.20 µs` | `p99: 259.46 µs`
+  - With `rejection_cache=True`: `511,679 ops/s` | `p50: 1.40 µs` | `p95: 2.79 µs` | `p99: 2.89 µs` (**58.2x faster** on localhost; orders of magnitude higher over real network RTT)
+
 ---
 
-## Roadmap (`v0.2.0`)
+## What's New in `v0.2.0`
 
-- Atomic **Multi-Limit** enforcement (RPM + TPM in a single Lua script using Redis Cluster Hash Tags `{key}`).
-- **Ephemeral Local Rejection Cache** to skip Redis round-trips while a key is known-blocked.
-- Client-side blocking **`wait()` / `acquire()`** for outbound API throttling.
+- **Atomic Multi-Limit (`MultiRateLimiter` / `AsyncMultiRateLimiter`):** All-or-nothing RPM + TPM enforcement across Rust (canonical lock ordering + zero reject pollution), Redis (single atomic two-pass Lua + Cluster Hash Tags `{key}`), and PostgreSQL (ordered `pg_advisory_xact_lock` + `FOR UPDATE` + zero MVCC writes on reject).
+- **Ephemeral Local Rejection Cache (`RustRejectionCache`):** Cost-aware bounded negative cache with Dekker `AtomicU64` invalidation epochs (ABA-safe against in-flight `allow()` vs `refund()`), conservative RTT adjustment, and no fallback poisoning.
+- **Client-Side Blocking `acquire()`:** Sync & async waiting with monotonic deadlines, fail-fast `RateLimitTimeoutError`, finite `retry_after` validation, and budget-clamped jitter.
 
 ---
 
